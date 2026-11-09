@@ -758,6 +758,7 @@ def collect_locked(args):
     signatures_path = file_signatures_path(args.state)
     queue_path = pending_queue_path(args.state)
     scanned = {}
+    # @lat: [[collection#Pending queue]]
     # Observations found but not yet sent wait in the pending queue, so the
     # transcripts they came from never need re-reading after a failed upload.
     pending = {item["idempotency_key"]: item for item in load_pending_queue(queue_path)}
