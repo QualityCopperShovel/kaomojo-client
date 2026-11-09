@@ -526,11 +526,27 @@ def load_file_signatures(path):
     return value
 
 
+def pending_queue_path(state_path):
+    return state_path.with_name(f"{state_path.stem}-pending.json")
+
+
+def load_pending_queue(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    if not isinstance(value, list) or not all(
+        isinstance(item, dict) and isinstance(item.get("idempotency_key"), str) for item in value
+    ):
+        raise ValueError(f"Invalid pending queue: {path}")
+    return value
+
+
 def unchanged_since(previous, current):
     """Skip hook recording each transcript's size and mtime into ``current``.
 
-    A file is passed over when both match the last complete collection, so a
-    run re-reads only transcripts that changed rather than the whole history.
+    A file is passed over when both match the last scan, so a run re-reads
+    only transcripts that changed rather than the whole history.
     """
     def skip(path):
         stat = path.stat()
@@ -740,17 +756,25 @@ def collect_locked(args):
     for source, count in newly_initialized.items():
         print(f"Initialized {source}: {count} existing observations marked as seen")
     signatures_path = file_signatures_path(args.state)
+    queue_path = pending_queue_path(args.state)
     scanned = {}
-    pending = list(all_observations(
+    # Observations found but not yet sent wait in the pending queue, so the
+    # transcripts they came from never need re-reading after a failed upload.
+    pending = {item["idempotency_key"]: item for item in load_pending_queue(queue_path)}
+    for item in all_observations(
         args.codex_sessions, args.claude_projects, args.hermes_state,
         args.gemini_sessions, args.pi_sessions, sent_ids, args.context,
         unchanged_since(load_file_signatures(signatures_path), scanned),
-    ))
+    ):
+        pending.setdefault(item["idempotency_key"], item)
+    pending = [item for key, item in pending.items() if key not in sent_ids]
     filtered = [item for item in pending if not may_contain_kaomoji(item)]
     pending = [item for item in pending if may_contain_kaomoji(item)]
     if filtered:
         sent_ids.update(item["idempotency_key"] for item in filtered)
         save_state(args.state, sent_ids, initialized_sources)
+    atomic_private_json(queue_path, pending)
+    atomic_private_json(signatures_path, scanned)
     api_key = load_key(args.credentials)
     accepted = rejected = 0
     rejection_reasons = Counter()
@@ -770,13 +794,15 @@ def collect_locked(args):
             record_warnings(warnings, result)
             sent_ids.update(item["idempotency_key"] for item in batch)
             save_state(args.state, sent_ids, initialized_sources)
+            atomic_private_json(
+                queue_path, [item for item in pending if item["idempotency_key"] not in sent_ids],
+            )
     if deferred:
         print(
             f"Partial: {accepted} accepted, {rejected} rejected, "
             f"{deferred} observations left for the next collection"
         )
     else:
-        atomic_private_json(signatures_path, scanned)
         print(
             f"Complete: {accepted} accepted, {rejected} rejected, "
             f"{len(filtered)} plain-text prefixes skipped locally"
