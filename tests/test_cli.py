@@ -22,12 +22,14 @@ from kaomojo_client.cli import (
     configure_windows_schedule,
     client_lock,
     client_environment,
+    collect_locked,
     import_history,
     load_key,
     load_sent_ids,
     load_state,
     may_contain_kaomoji,
     maybe_auto_update,
+    load_recovery_holds,
     observations,
     observation_batches,
     post_batch,
@@ -37,6 +39,7 @@ from kaomojo_client.cli import (
     print_warnings,
     SubmissionError,
     parser,
+    recovery_hold_path,
     save_key,
     setup,
 )
@@ -169,6 +172,53 @@ class ClientTest(unittest.TestCase):
         result = post_resilient_batch(SimpleNamespace(post=post), "ar_abcdefghijklmnopqrstuvwxyz", batch)
         self.assertEqual(result["accepted"], 2)
         self.assertEqual(calls, [2, 1, 1])
+
+    def test_recovery_hold_preserves_an_expired_batch_without_scheduled_retries(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "state.json"
+            state.write_text(json.dumps({
+                "version": 2, "sent_ids": [], "initialized_sources": ["codex"],
+            }), encoding="utf-8")
+            observation = {
+                "idempotency_key": "held-observation",
+                "message_start": "(•‿•) Awaiting recovery",
+                "harness": "codex",
+                "observed_at": "2026-12-18T00:00:00Z",
+            }
+            args = SimpleNamespace(
+                context=None, deadline=120, state=state, credentials=root / "credentials.json",
+                codex_sessions=root / "sessions", claude_projects=root / "claude",
+                hermes_state=root / "hermes.db", gemini_sessions=root / "gemini",
+                pi_sessions=root / "pi",
+            )
+            recovery = SubmissionError(
+                409, "A prior kaomoji extraction is unresolved",
+                code="inference_recovery_required",
+            )
+            with patch("kaomojo_client.cli.maybe_auto_update"), patch(
+                "kaomojo_client.cli.baseline_new_sources", return_value={}
+            ), patch(
+                "kaomojo_client.cli.all_observations", return_value=iter([observation])
+            ), patch("kaomojo_client.cli.load_key", return_value="ar_abcdefghijklmnopqrstuvwxyz"), patch(
+                "kaomojo_client.cli.post_resilient_batch", side_effect=recovery
+            ) as post:
+                collect_locked(args)
+            self.assertEqual(post.call_count, 1)
+            holds = load_recovery_holds(recovery_hold_path(state))
+            self.assertEqual(len(holds), 1)
+            self.assertEqual(holds[0]["code"], "inference_recovery_required")
+            self.assertEqual(holds[0]["observations"], [observation])
+
+            with patch("kaomojo_client.cli.maybe_auto_update"), patch(
+                "kaomojo_client.cli.baseline_new_sources", return_value={}
+            ), patch(
+                "kaomojo_client.cli.all_observations", return_value=iter([observation])
+            ), patch("kaomojo_client.cli.load_key", return_value="ar_abcdefghijklmnopqrstuvwxyz"), patch(
+                "kaomojo_client.cli.post_resilient_batch"
+            ) as post:
+                collect_locked(args)
+            post.assert_not_called()
 
     def test_help_names_both_supported_agents(self):
         help_text = parser().format_help()

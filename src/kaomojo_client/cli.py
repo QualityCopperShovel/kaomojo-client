@@ -530,6 +530,10 @@ def pending_queue_path(state_path):
     return state_path.with_name(f"{state_path.stem}-pending.json")
 
 
+def recovery_hold_path(state_path):
+    return state_path.with_name(f"{state_path.stem}-recovery.json")
+
+
 def load_pending_queue(path):
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -540,6 +544,35 @@ def load_pending_queue(path):
     ):
         raise ValueError(f"Invalid pending queue: {path}")
     return value
+
+
+def load_recovery_holds(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    if (
+        not isinstance(value, dict)
+        or value.get("version") != 1
+        or not isinstance(value.get("holds"), list)
+        or not all(
+            isinstance(hold, dict)
+            and hold.get("code") == "inference_recovery_required"
+            and isinstance(hold.get("held_at"), str)
+            and isinstance(hold.get("observations"), list)
+            and all(
+                isinstance(item, dict) and isinstance(item.get("idempotency_key"), str)
+                for item in hold["observations"]
+            )
+            for hold in value["holds"]
+        )
+    ):
+        raise ValueError(f"Invalid recovery hold: {path}")
+    return value["holds"]
+
+
+def save_recovery_holds(path, holds):
+    atomic_private_json(path, {"version": 1, "holds": holds})
 
 
 def unchanged_since(previous, current):
@@ -757,18 +790,33 @@ def collect_locked(args):
         print(f"Initialized {source}: {count} existing observations marked as seen")
     signatures_path = file_signatures_path(args.state)
     queue_path = pending_queue_path(args.state)
+    hold_path = recovery_hold_path(args.state)
+    recovery_holds = load_recovery_holds(hold_path)
+    held_ids = {
+        item["idempotency_key"]
+        for hold in recovery_holds
+        for item in hold["observations"]
+    }
     scanned = {}
     # @lat: [[collection#Pending queue]]
     # Observations found but not yet sent wait in the pending queue, so the
     # transcripts they came from never need re-reading after a failed upload.
-    pending = {item["idempotency_key"]: item for item in load_pending_queue(queue_path)}
+    pending = {
+        item["idempotency_key"]: item
+        for item in load_pending_queue(queue_path)
+        if item["idempotency_key"] not in held_ids
+    }
     for item in all_observations(
         args.codex_sessions, args.claude_projects, args.hermes_state,
         args.gemini_sessions, args.pi_sessions, sent_ids, args.context,
         unchanged_since(load_file_signatures(signatures_path), scanned),
     ):
-        pending.setdefault(item["idempotency_key"], item)
-    pending = [item for key, item in pending.items() if key not in sent_ids]
+        if item["idempotency_key"] not in held_ids:
+            pending.setdefault(item["idempotency_key"], item)
+    pending = [
+        item for key, item in pending.items()
+        if key not in sent_ids and key not in held_ids
+    ]
     filtered = [item for item in pending if not may_contain_kaomoji(item)]
     pending = [item for item in pending if may_contain_kaomoji(item)]
     if filtered:
@@ -782,13 +830,32 @@ def collect_locked(args):
     warnings = Counter()
     batches = list(observation_batches(pending))
     deferred = 0
+    newly_held = 0
     with requests.Session() as session:
         for index, batch in enumerate(batches):
             remaining = args.deadline - (time.monotonic() - started)
             if remaining < BATCH_WINDOW_SECONDS:
                 deferred = sum(len(later) for later in batches[index:])
                 break
-            result = post_resilient_batch(session, api_key, batch, min(120, remaining))
+            try:
+                result = post_resilient_batch(session, api_key, batch, min(120, remaining))
+            except SubmissionError as error:
+                if error.code != "inference_recovery_required":
+                    raise
+                recovery_holds.append({
+                    "code": error.code,
+                    "held_at": datetime.now(timezone.utc).isoformat(),
+                    "observations": batch,
+                })
+                held_ids.update(item["idempotency_key"] for item in batch)
+                pending = [
+                    item for item in pending
+                    if item["idempotency_key"] not in held_ids
+                ]
+                atomic_private_json(queue_path, pending)
+                save_recovery_holds(hold_path, recovery_holds)
+                newly_held += len(batch)
+                continue
             accepted += result["accepted"]
             rejected += result["rejected"]
             record_rejections(rejection_reasons, result)
@@ -810,6 +877,17 @@ def collect_locked(args):
         )
     print_rejections(rejection_reasons)
     print_warnings(warnings)
+    if newly_held:
+        print(
+            f"Recovery hold: {newly_held} observations were preserved locally and "
+            "will not be resent automatically."
+        )
+    elif recovery_holds:
+        held_count = sum(len(hold["observations"]) for hold in recovery_holds)
+        print(
+            f"Recovery hold: {held_count} observations remain preserved locally and "
+            "will not be resent automatically."
+        )
 
 
 def new_import_state():
