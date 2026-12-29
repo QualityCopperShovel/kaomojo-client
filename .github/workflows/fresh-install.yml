@@ -1,0 +1,17 @@
+# Installs the published client on an empty machine, so a dead download address shows here first.
+name: Fresh install
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: |
+          python3 -m venv v
+          v/bin/pip install --no-cache-dir -v "git+https://github.com/${{ github.repository }}.git@${{ github.sha }}" > log; grep -E 'Downloading.*coding_agent|Successfully installed' log
+          v/bin/kaomojo --version
